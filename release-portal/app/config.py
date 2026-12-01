@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+# Docker repository name: slash-separated path components, no leading slash.
+REPO_RE = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$")
 
 ARCH_ALIASES = {
     "amd64": "amd64",
@@ -55,10 +57,35 @@ class Config:
     debug: bool = False
     sync_verify: bool = False
     start_reconciler: bool = True
+    # Read-only Registry HTTP API v2 settings.
+    registry_repo: str = "app"
+    # Preferred host:port shown in copy-paste pull commands.  When empty the
+    # request's Host header is used.
+    registry_external_host: str = ""
+    portal_version: str = "0.0.0-dev"
 
 
 def _env(name: str, default: str | None = None) -> str | None:
     return os.environ.get(name, default)
+
+
+def _read_portal_version() -> str:
+    """Resolve the pinned portal release version.
+
+    Priority: ``RELEASE_VERSION`` environment variable, then a ``VERSION``
+    file shipped next to the package (baked into the container image), then a
+    development placeholder.
+    """
+
+    env_value = os.environ.get("RELEASE_VERSION", "").strip()
+    if env_value:
+        return env_value
+    version_file = Path(__file__).resolve().parent.parent / "VERSION"
+    try:
+        text = version_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return "0.0.0-dev"
+    return text or "0.0.0-dev"
 
 
 def load_config(overrides: Mapping[str, Any] | None = None) -> Config:
@@ -92,6 +119,9 @@ def load_config(overrides: Mapping[str, Any] | None = None) -> Config:
         "debug": _as_bool(_env("RELEASE_DEBUG"), False),
         "sync_verify": _as_bool(_env("RELEASE_SYNC_VERIFY"), False),
         "start_reconciler": _as_bool(_env("RELEASE_START_RECONCILER"), True),
+        "registry_repo": _env("RELEASE_REGISTRY_REPO", "app"),
+        "registry_external_host": _env("RELEASE_REGISTRY_HOST", ""),
+        "portal_version": _read_portal_version(),
     }
     if overrides:
         env.update(overrides)
@@ -119,3 +149,5 @@ def validate_config(cfg: Config) -> None:
             )
     if cfg.verify_workers < 1:
         raise ValueError("verify_workers must be >= 1")
+    if not REPO_RE.match(cfg.registry_repo):
+        raise ValueError(f"invalid registry repository name: {cfg.registry_repo!r}")

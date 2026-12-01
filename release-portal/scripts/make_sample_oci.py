@@ -1,10 +1,19 @@
-"""Generate throwaway single-architecture OCI layouts for demos and tests."""
+"""Generate throwaway single-architecture OCI layouts for demos and tests.
+
+The produced layouts are *real* OCI images: layers are gzip-compressed tar
+archives and the config's ``rootfs.diff_ids`` carry their uncompressed
+digests, so an image assembled from them can be pulled through the portal's
+read-only Registry API with an ordinary ``docker pull`` and run on a matching
+architecture.
+"""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +33,26 @@ def _canonical(document: Any) -> bytes:
     ).encode()
 
 
+def _layer_targz(arch: str, version: str, position: int) -> tuple[bytes, bytes]:
+    """Return ``(compressed tar bytes, uncompressed tar bytes)`` for one layer."""
+
+    marker = (
+        f"release-portal sample layer {position}\n"
+        f"arch={arch} version={version}\n"
+    ).encode()
+    uncompressed = io.BytesIO()
+    with tarfile.open(fileobj=uncompressed, mode="w") as archive:
+        info = tarfile.TarInfo("etc/release-portal-marker.txt")
+        info.size = len(marker)
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(marker))
+    raw = uncompressed.getvalue()
+    import gzip
+
+    compressed = gzip.compress(raw, mtime=0)
+    return compressed, raw
+
+
 def build_layout(
     target: Path,
     arch: str,
@@ -31,10 +60,17 @@ def build_layout(
     *,
     os_name: str = "linux",
     layer_payloads: list[bytes] | None = None,
+    layer_diff_ids: list[str] | None = None,
     extra_annotations: dict[str, str] | None = None,
     multi_arch: bool = False,
 ) -> dict[str, str]:
-    """Write an OCI layout for one image and return key digests."""
+    """Write an OCI layout for one image and return key digests.
+
+    ``layer_payloads`` are the bytes stored as layer blobs.  For real images
+    they are gzip tarballs and ``layer_diff_ids`` carries the digest of each
+    uncompressed tar; when omitted, the payloads are treated as raw fixtures
+    (their own digest is used as the diff id).
+    """
 
     blobs = target / "blobs" / "sha256"
     blobs.mkdir(parents=True, exist_ok=True)
@@ -42,9 +78,16 @@ def build_layout(
         json.dumps({"imageLayoutVersion": "1.0.0"}), encoding="utf-8"
     )
 
-    payloads = layer_payloads or [f"layer for {arch} {version}".encode()]
-    layer_descriptors = []
-    for payload in payloads:
+    layer_descriptors: list[dict[str, Any]] = []
+    if layer_payloads is None:
+        compressed, raw = _layer_targz(arch, version, 0)
+        layer_payloads = [compressed]
+        layer_diff_ids = [_digest(raw)]
+    if layer_diff_ids is None:
+        # Legacy fixture path: stored bytes are the uncompressed content.
+        layer_diff_ids = [_digest(blob) for blob in layer_payloads]
+    diff_ids = list(layer_diff_ids)
+    for payload in layer_payloads:
         digest = _digest(payload)
         (blobs / digest.split(":", 1)[1]).write_bytes(payload)
         layer_descriptors.append(
@@ -60,14 +103,17 @@ def build_layout(
         "architecture": arch,
         "os": os_name,
         "created": "2026-01-01T00:00:00Z",
-        "config": {},
-        "rootfs": {
-            "type": "layers",
-            "diff_ids": [
-                "sha256:" + hashlib.sha256(payload).hexdigest() for payload in payloads
-            ],
+        "config": {
+            "Env": ["RELEASE_PORTAL_SAMPLE=1"],
+            "Cmd": ["/bin/sh", "-c", "cat /etc/release-portal-marker.txt || true"],
         },
-        "history": [],
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+        "history": [
+            {
+                "created": "2026-01-01T00:00:00Z",
+                "comment": f"release-portal sample {arch} {version}",
+            }
+        ],
     }
     config_bytes = _canonical(config)
     config_digest = _digest(config_bytes)
@@ -158,15 +204,23 @@ def main() -> None:
         import shutil
 
         shutil.rmtree(target)
+    if args.layers > 1:
+        built = [
+            _layer_targz(args.arch, args.version, position)
+            for position in range(args.layers)
+        ]
+        payloads = [compressed for compressed, _ in built]
+        diff_ids = [_digest(raw) for _, raw in built]
+    else:
+        payloads = None
+        diff_ids = None
     digests = build_layout(
         target,
         args.arch,
         args.version,
         os_name=args.os_name,
-        layer_payloads=[
-            f"layer-{position} for {args.arch} {args.version}".encode()
-            for position in range(args.layers)
-        ],
+        layer_payloads=payloads,
+        layer_diff_ids=diff_ids,
         multi_arch=args.multi_arch,
     )
     print(json.dumps({"target": str(target), **digests}, indent=2))

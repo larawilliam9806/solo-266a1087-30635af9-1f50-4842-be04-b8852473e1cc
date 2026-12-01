@@ -53,6 +53,16 @@
       <div class="current muted">标签 <code>{{ tag }}</code> 尚未发布</div>
     {% endif %}
   </div>
+  {% if current_pull %}
+  <div class="pull-box">
+    <h3>现行版本拉取命令（按双架构索引摘要固定）</h3>
+    <div class="pull-row">
+      <code class="pull-cmd" id="current-pull">{{ current_pull }}</code>
+      <button type="button" class="copy-btn" data-target="current-pull">复制</button>
+    </div>
+    <p class="hint">每次成功发布的历史版本，其固定摘要的拉取命令见对应「版本详情」页。</p>
+  </div>
+  {% endif %}
 
   {% if versions %}
   <table class="versions">
@@ -106,4 +116,35 @@
     <p class="hint">还没有任何已核验的产物。</p>
   {% endif %}
 </section>
+<script>
+(function () {
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand('copy'); } catch (err) {}
+    document.body.removeChild(area);
+  }
+  document.querySelectorAll('.copy-btn').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var target = document.getElementById(button.dataset.target);
+      if (!target) { return; }
+      var text = target.innerText.trim();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          button.textContent = '已复制';
+          setTimeout(function () { button.textContent = '复制'; }, 1500);
+        }).catch(function () { fallbackCopy(text); });
+      } else {
+        fallbackCopy(text);
+        button.textContent = '已复制';
+        setTimeout(function () { button.textContent = '复制'; }, 1500);
+      }
+    });
+  });
+})();
+</script>
 {% endblock %}

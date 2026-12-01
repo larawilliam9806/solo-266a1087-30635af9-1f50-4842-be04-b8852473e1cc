@@ -32,6 +32,7 @@ from .oci import (
     load_json_bytes,
     parse_digest,
 )
+from .registry import register_registry
 from .release import (
     OUTCOME_DUPLICATE,
     OUTCOME_REJECTED,
@@ -97,10 +98,16 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
     manager = ReleaseManager(cfg, store)
     app.extensions["store"] = store
     app.extensions["release_manager"] = manager
+    register_registry(app, store, cfg)
 
     @app.context_processor
     def inject_globals() -> dict[str, Any]:
-        return {"config": cfg, "arches": cfg.arches, "tag": cfg.tag}
+        return {
+            "config": cfg,
+            "arches": cfg.arches,
+            "tag": cfg.tag,
+            "portal_version": cfg.portal_version,
+        }
 
     # -- pages -------------------------------------------------------------
     @app.get("/healthz")
@@ -109,7 +116,9 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             store.read_state()
         except StoreError as exc:
             return jsonify({"status": "error", "detail": str(exc)}), 500
-        return jsonify({"status": "ok", "tag": cfg.tag})
+        return jsonify(
+            {"status": "ok", "tag": cfg.tag, "version": cfg.portal_version}
+        )
 
     @app.get("/")
     def index() -> str:
@@ -120,12 +129,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             error = None
         except StoreError as exc:
             versions, current, error = [], None, str(exc)
+        pull = None
+        if current and current.get("indexDigest"):
+            pull = build_pull_command(
+                cfg, current["indexDigest"], request.host
+            )
         return render_template(
             "index.html",
             versions=versions,
             current=current,
             error=error,
             local_artifacts=list_local_artifacts(cfg),
+            current_pull=pull,
         )
 
     @app.get("/versions/<version>")
@@ -144,6 +159,20 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             None,
         )
         attempts = store.attempts_for(version)
+        # One copy-pasteable, immutable pull command per release of this
+        # version.  Commands reference the multi-arch index by digest, so they
+        # keep pulling this exact release even after the tag moves on.
+        releases = store.published_releases_by_version().get(version, [])
+        pull_commands = [
+            {
+                "digest": record["indexDigest"],
+                "publishedAt": record.get("publishedAt"),
+                "command": build_pull_command(
+                    cfg, record["indexDigest"], request.host
+                ),
+            }
+            for record in releases
+        ]
         return render_template(
             "version.html",
             version=version,
@@ -151,6 +180,7 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
             view=view,
             attempts=attempts,
             current=state.get("current"),
+            pull_commands=pull_commands,
         )
 
     @app.post("/publish/retry/<version>")
@@ -365,6 +395,21 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
 
 # -- helpers ------------------------------------------------------------------
+def registry_host(cfg: Config, request_host: str | None) -> str:
+    """Host:port used in copy-paste pull commands."""
+
+    if cfg.registry_external_host:
+        return cfg.registry_external_host.strip("/")
+    return request_host or f"{cfg.host}:{cfg.port}"
+
+
+def build_pull_command(cfg: Config, index_digest: str, request_host: str | None) -> str:
+    """Immutable ``docker pull`` line pinned to a multi-arch index digest."""
+
+    host = registry_host(cfg, request_host)
+    return f"docker pull {host}/{cfg.registry_repo}@{index_digest}"
+
+
 def _add_bytes(archive: tarfile.TarFile, name: str, data: bytes) -> None:
     info = tarfile.TarInfo(name)
     info.size = len(data)

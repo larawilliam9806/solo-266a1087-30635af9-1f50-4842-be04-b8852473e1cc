@@ -47,6 +47,25 @@
     </tbody>
   </table>
 
+  {% if pull_commands %}
+  <div class="pull-box">
+    <h3>Docker 拉取命令（按双架构索引摘要固定）</h3>
+    <p class="hint">
+      每条命令对应一次成功发布：引用的是该次发布的多架构索引摘要（digest），
+      即使标签 <code>{{ tag }}</code> 之后切到更高版本、或服务重启，这条命令仍会拉到本版本的原始镜像。
+    </p>
+    {% for item in pull_commands %}
+    <div class="pull-row">
+      <code class="pull-cmd" id="pull-{{ loop.index }}">{{ item.command }}</code>
+      <button type="button" class="copy-btn" data-target="pull-{{ loop.index }}">复制</button>
+      {% if item.publishedAt %}<span class="pull-time">发布于 {{ item.publishedAt }}</span>{% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% elif view and not view.complete %}
+  <p class="hint">该版本尚未发布：架构齐全并成功发布后，这里会出现按索引摘要固定的拉取命令。</p>
+  {% endif %}
+
   <div class="actions">
     {% if view and view.complete and not view.isCurrent and not view.belowCurrent %}
       <form method="post" action="{{ url_for('retry_publish', version=version) }}">
@@ -104,4 +123,35 @@
     <p class="hint">暂无记录。</p>
   {% endif %}
 </section>
+<script>
+(function () {
+  function fallbackCopy(text, button) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand('copy'); } catch (err) {}
+    document.body.removeChild(area);
+  }
+  document.querySelectorAll('.copy-btn').forEach(function (button) {
+    button.addEventListener('click', function () {
+      var target = document.getElementById(button.dataset.target);
+      if (!target) { return; }
+      var text = target.innerText.trim();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          button.textContent = '已复制';
+          setTimeout(function () { button.textContent = '复制'; }, 1500);
+        }).catch(function () { fallbackCopy(text, button); });
+      } else {
+        fallbackCopy(text, button);
+        button.textContent = '已复制';
+        setTimeout(function () { button.textContent = '复制'; }, 1500);
+      }
+    });
+  });
+})();
+</script>
 {% endblock %}

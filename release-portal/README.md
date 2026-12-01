@@ -1,6 +1,6 @@
 # 本地 OCI 镜像发布台
 
-一个用于本地（单机 / 内网）发布多架构镜像的 Flask 服务：发布员选中按版本号与架构命名的 OCI 布局产物，服务逐层核对摘要，两种架构到齐后自动把共用标签指向该版本。
+一个用于本地（单机 / 内网）发布多架构镜像的 Flask 服务：发布员选中按版本号与架构命名的 OCI 布局产物，服务逐层核对摘要，两种架构到齐后自动把共用标签指向该版本，并通过内置的**只读 Registry HTTP API v2** 让镜像可以直接用 `docker pull` 按摘要拉取。
 
 amd64 与 arm64 各自独立构建、各自上传，但**发布时共用一个标签**（默认 `latest`）。发布产物是一个嵌套 OCI 索引（一个 tag → 一个 index → 两个单架构 manifest）。
 
@@ -19,22 +19,91 @@ amd64 与 arm64 各自独立构建、各自上传，但**发布时共用一个�
 | 写入失败沿用现行标签 | `index.json` 通过「临时文件 + fsync + rename」原子替换；失败时旧标签原样可用 |
 | 重提该版已核验产物可重试发布 | 重复提交会触发 `retry`，或点击版本页「重试发布」按钮 |
 | 网页标出各版缺的架构 | 首页每行显示 `amd64 ✓` / `arm64 缺失` 与「缺 arm64」 |
-| 下载现行标签指向的镜像索引 | `/tags/<tag>/index.json`，另有 `/exports/current.oci` 下载可离线导入的完整布局 tar |
+| 固定到一次正式发布 | `VERSION` + `PORTAL_VERSION` 固定镜像标签，Compose 不使用浮动 `latest`（见「固定版本部署」） |
+| 版本页可复制的 Docker 拉取命令 | 每次成功发布都给出按**双架构索引摘要**固定的 `docker pull host/repo@<index-digest>` |
+| 只读 Registry API v2 | 按摘要提供索引 / 清单 / config / 层的原始字节，大层流式发送、支持 Range/HEAD |
+| 发布一生效即可按摘要拉取 | 发布即进入「已发布摘要允许清单」，registry 立刻可拉 |
+| 待发布 / 发布失败对象拒绝拉取 | 只被未发布版本引用的对象即使已在对象库中，registry 也返回 404 |
+| 切版 / 重启后旧命令仍有效 | `publishedIndexes` 只增不减，历史索引与其全部 blob 永久可拉 |
+| 慢拉取不阻塞发布 | 单进程多线程 + 磁盘流式发送，拉取与发布互不阻塞 |
+| 下载现行标签的镜像索引 | `/tags/<tag>/index.json`，另有 `/exports/current.oci` 下载可离线导入的完整布局 tar |
 
-## 快速开始（docker compose）
+## 快速开始（docker compose，固定版本部署）
+
+发布台本身的部署固定到一次正式发布：仓库根目录的 `VERSION` 文件是当前发布版本号，`docker-compose.yml` 中的镜像标签由 `PORTAL_VERSION` 决定，**不使用浮动的 `latest`**。
 
 ```bash
 cd release-portal
-mkdir -p artifacts
-# 把本地产物放进来，例如：
-#   artifacts/app-1.4.2-amd64/       （OCI layout 目录）
-#   artifacts/app-1.4.2-arm64.tar    （或打包成 tar / tar.gz / zip）
-docker compose up --build
+# 读取 VERSION（默认 1.0.0），构建并启动 release-portal:<VERSION>
+scripts/deploy.sh --build
+# 或显式固定到另一个不可变版本：
+PORTAL_VERSION=1.2.3 scripts/deploy.sh --build
 ```
 
-打开 <http://localhost:8080>，勾选两个架构的产物，点「核验并提交」。arm64 到齐时页面提示“已发布 1.4.2”。
+`scripts/deploy.sh` 会：
 
-`docker-compose.yml` 里 `./artifacts` 以只读方式挂载到容器的 `/artifacts`；`/data` 是持久卷，存放对象库、状态与已核验产物。可用 `RELEASE_TAG` 改标签，`RELEASE_ARCHES` 改需要的架构集合（默认 `amd64,arm64`）。
+1. 从 `VERSION`（或 `PORTAL_VERSION` 环境变量）取版本号；
+2. 以该版本号构建镜像 `release-portal:<版本>`（构建参数 `RELEASE_VERSION` 写入 `/healthz` 与页脚）；
+3. 导出 `PORTAL_VERSION` 后执行 `docker compose up -d`，Compose 的 `${PORTAL_VERSION:?...}` 守卫保证未固定版本时拒绝启动。
+
+打开 <http://localhost:8080>。`docker-compose.yml` 里 `./artifacts` 以只读方式挂载到容器的 `/artifacts`；`/data` 是持久卷，存放对象库、状态与已核验产物。
+
+### 发布双架构样例并用本机 Docker 拉取
+
+```bash
+# 在 artifacts/ 下生成 amd64 + arm64 的真实 OCI 样例（gzip tar 层、diff_id 正确），
+# 并通过 /submit/json 自动核验、发布。
+scripts/publish_sample.sh            # 默认版本 1.0.0
+SAMPLE_VERSION=2.0.0 scripts/publish_sample.sh
+```
+
+发布成功后，首页与版本详情页会出现可复制的命令，形如：
+
+```bash
+docker pull localhost:8080/app@sha256:<双架构索引摘要>
+```
+
+该命令引用的是**多架构索引的摘要**，与标签无关：标签之后切到更高版本、甚至发布台重启，这条命令仍然拉到当时发布的原始镜像。Docker 守护进程会按本机架构自动选择 amd64 或 arm64 的 manifest。也可以按标签拉取当前版本：
+
+```bash
+docker pull localhost:8080/app:latest
+```
+
+> 本地 HTTP 仓库若提示 HTTP 不安全，请把 `localhost:8080` 加入 Docker 的 `insecure-registries`（localhost 在多数 Docker Desktop 版本中默认允许）。
+
+## 只读 Registry HTTP API v2
+
+发布台内置一个只读的 OCI Distribution 兼容接口（`app/registry.py`），仓库名由 `RELEASE_REGISTRY_REPO` 配置（默认 `app`，仓库路径可任意）。
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /v2/` | API 版本探测，返回 `Docker-Distribution-API-Version: registry/2.0` |
+| `GET /v2/<name>/tags/list` | 标签枚举（只读，只有配置的发布标签） |
+| `GET /v2/<name>/manifests/<digest 或 tag>` | 取索引 / 镜像清单原始字节 |
+| `HEAD /v2/<name>/manifests/<ref>` | 只取头部，含 `Docker-Content-Digest` 与 `Content-Length` |
+| `GET /v2/<name>/blobs/<digest>` | 取 config / 层原始字节，**流式发送**、支持 `Range` |
+| `HEAD /v2/<name>/blobs/<digest>` | 层存在性与大小探测 |
+| `POST/PUT/PATCH .../blobs/uploads`、`PUT .../manifests` | 一律 `405 DENIED`（只读，发布只能走发布台页面/接口） |
+
+所有响应都带 `Docker-Content-Digest`；清单响应的 `Content-Type` 按对象是索引还是镜像清单分别为 `application/vnd.oci.image.index.v1+json` / `application/vnd.oci.image.manifest.v1+json`。大层通过 `send_file(conditional=True)` 直接从文件描述符分块发送，不会读入内存，并支持断点续传（`206 Partial Content`）。
+
+### 拉取访问控制（允许清单）
+
+- 一个摘要**只有在被某个已生效发布的索引可达时**才可拉取。允许清单由状态文件中只增不减的 `publishedIndexes` 日志和 `index.json` 的标签描述符合并计算，按 `state.json`/`index.json` 的 mtime 缓存并在每次发布后自动失效。
+- **只被待发布版本或发布失败版本引用的对象，即使字节已经在对象库中，registry 也返回 404**（与「不存在」不可区分，避免泄露未发布内容）。
+- 发布一旦成功（`index.json` 与状态原子提交完成），新索引及其全部 manifest/config/层立即进入允许清单，立即可按摘要拉取。
+- 标签切换不删除任何旧索引；`publishedIndexes` 永不裁剪，因此历史 `docker pull ...@<旧摘要>` 命令在重启后依然有效。慢拉取在独立线程上流式进行，期间其它版本照常发布。
+
+用 curl 模拟一次完整拉取：
+
+```bash
+# 1. 按标签或摘要取双架构索引
+curl -s http://localhost:8080/v2/app/manifests/latest \
+  -H 'Accept: application/vnd.oci.image.index.v1+json' -D -
+# 2. 按摘要取某个架构的 manifest，再取其 config 与层
+curl -s http://localhost:8080/v2/app/manifests/<manifest-digest>
+curl -s --range 0-1023 http://localhost:8080/v2/app/blobs/<layer-digest> -o part.bin
+```
 
 ## 本地产物命名约定
 
@@ -73,14 +142,15 @@ app-1.4.2-amd64/
 
 | 路径 | 作用 |
 | --- | --- |
-| `GET /` | 版本总览：每版每架构状态、缺失架构、现行标签、上传/选择产物 |
-| `GET /versions/<版号>` | 版本详情：清单/config 摘要、缺失架构、最近核验记录与对象级明细 |
+| `GET /` | 版本总览：每版每架构状态、缺失架构、现行标签、上传/选择产物、现行版本摘要拉取命令 |
+| `GET /versions/<版号>` | 版本详情：清单/config 摘要、缺失架构、最近核验记录、每次成功发布的可复制拉取命令 |
 | `POST /submit` | 表单提交（`artifact` 文件 / `local_path` 本地产物），逐项隔离 |
 | `POST /publish/retry/<版号>` | 重新核验已存产物并重试发布 |
 | `POST /submit/json` | `{"paths": [...]}`，给 CI 调用，返回每项核验结果 |
+| `GET /v2/`、`/v2/<repo>/manifests/...`、`/v2/<repo>/blobs/...` | 只读 Registry HTTP API v2（见上） |
 | `GET /tags/<tag>/index.json` | 下载现行标签指向的镜像索引（`application/vnd.oci.image.index.v1+json`） |
 | `GET /exports/current.oci` | 下载现行标签的完整 OCI 布局 tar（含 index、ocilayout、全部 blob） |
-| `GET /healthz` | 健康检查 |
+| `GET /healthz` | 健康检查，含发布台版本号 `version` |
 
 用下载到的布局可以直接离线加载：
 
@@ -98,6 +168,9 @@ skopeo copy oci:/tmp/oci:latest docker-daemon:app:1.4.2
 | `RELEASE_ARTIFACT_DIR` | `/artifacts` | 发布员可选的本地产物目录 |
 | `RELEASE_TAG` | `latest` | 共用标签名 |
 | `RELEASE_ARCHES` | `amd64,arm64` | 要求的架构集合 |
+| `RELEASE_REGISTRY_REPO` | `app` | 只读 Registry 的仓库名与页面拉取命令中的 repo 部分 |
+| `RELEASE_REGISTRY_HOST` | 空（用请求 Host） | 拉取命令里固定显示的 `host:port` |
+| `RELEASE_VERSION` | 读 `VERSION` 文件 | 发布台自身的正式发布版本号（写入 `/healthz` 与页脚） |
 | `RELEASE_VERIFY_WORKERS` | `4` | 核验线程数 |
 | `RELEASE_RECONCILE_INTERVAL` | `5` | 后台发布检查间隔（秒） |
 | `RELEASE_MAX_UPLOAD_BYTES` | 4 GiB | 单次上传请求上限 |
@@ -116,7 +189,7 @@ python3 -m pytest tests -q
 python3 -m gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 8 wsgi:app
 ```
 
-生成演示产物：
+生成演示产物（真实 gzip tar 层，可直接经 registry 拉取）：
 
 ```bash
 python3 scripts/make_sample_oci.py /tmp/demo --arch amd64 --version 1.0.0
@@ -124,11 +197,12 @@ python3 scripts/make_sample_oci.py /tmp/demo --arch arm64 --version 1.0.0
 RELEASE_ARTIFACT_DIR=/tmp/demo RELEASE_DATA_DIR=/tmp/demo-data python3 -m gunicorn wsgi:app
 ```
 
-测试覆盖：版本解析与名称分类、对象缺失/截断/摘要不符/重复键/架构冲突、首份保留、自动发布、只升不降、写失败保留旧标签与重试、缺失架构展示、索引与布局下载、解压路径穿越/链接/压缩炸弹、后台 reconciler 与重启后状态恢复。
+测试覆盖：版本解析与名称分类、对象缺失/截断/摘要不符/重复键/架构冲突、首份保留、自动发布、只升不降、写失败保留旧标签与重试、缺失架构展示、索引与布局下载、解压路径穿越/链接/压缩炸弹、后台 reconciler 与重启后状态恢复，以及只读 Registry 的发布前/失败 404 门控、发布后摘要拉取、Range、只读拒绝、切版与重启后旧摘要仍可拉、页面拉取命令与样例 gzip 层 diff_id 一致性。
 
 ## 部署注意
 
-- 单进程运行（`--workers 1`）：状态由进程内锁 + `flock` 文件锁保护；`Reconciler` 是进程内线程。若要横向扩展，需要改为外部任务队列。
-- 服务面向可信内网的发布员，未内置账号体系；如需公网暴露，请在前面加反向代理与认证。
+- 单进程运行（`--workers 1`）：状态由进程内锁 + `flock` 文件锁保护；`Reconciler` 是进程内线程。若要横向扩展，需要改为外部任务队列。Registry 拉取走同一进程的工作线程（默认 16 个）并从磁盘流式发送，gunicorn 超时放宽到 600 秒，大层慢拉不会拖垮发布。
+- 服务面向可信内网的发布员，未内置账号体系；registry 同样只读且无鉴权，如需公网暴露，请在前面加反向代理与认证。
 - 上传的归档按不可信数据处理：拒绝绝对路径、`..` 越界、符号/硬链接与超限解压。
-- `/data` 需要被持久化；`index.json` 与 `portal/state.json` 都用原子替换写入，断电后不会留下半写文件。
+- `/data` 需要被持久化；`index.json` 与 `portal/state.json` 都用原子替换写入，断电后不会留下半写文件。`state.json` 中的 `publishedIndexes` 是只增日志，升级或重启后会自动从现有 `index.json` 回填，保证历史摘要拉取不中断。
+- 正式发布流程：更新 `VERSION` → `scripts/deploy.sh --build` 构建带不可变版本标签的镜像 → `docker compose up -d`。切勿在生产把镜像标签改成浮动的 `latest`。

@@ -97,6 +97,10 @@ def _empty_state() -> dict[str, Any]:
         "current": None,
         "versions": {},
         "attempts": [],
+        # Append-only log of every release that ever went live.  Unlike
+        # ``history`` it is never trimmed, so an old pull command keeps
+        # resolving long after the tag moved on to newer versions.
+        "publishedIndexes": [],
         "updatedAt": utcnow(),
     }
 
@@ -121,6 +125,10 @@ class Store:
         # (ingest -> publish -> record_attempt).  flock() is per open file
         # description, so nesting without this would deadlock the thread.
         self._lock_state = threading.local()
+        # Cache for the read-only registry's published-object allowlist; the
+        # cache key is the combined mtime of state.json and index.json.
+        self._allowlist_lock = threading.Lock()
+        self._allowlist_cache: tuple[tuple[float, int] | None, set[str]] | None = None
 
     # -- setup -------------------------------------------------------------
     def initialise(self) -> None:
@@ -146,6 +154,9 @@ class Store:
             )
         if not self.state_path.exists():
             atomic_write_json(self.state_path, _empty_state())
+        # Ensure pre-existing deployments also keep every live release
+        # reachable through the read-only registry after an upgrade/restart.
+        self.backfill_published_indexes()
 
     @contextlib.contextmanager
     def lock(self, exclusive: bool = True) -> Iterator[None]:
@@ -187,6 +198,7 @@ class Store:
             raise StoreError("状态文件版本不受支持")
         doc.setdefault("versions", {})
         doc.setdefault("attempts", [])
+        doc.setdefault("publishedIndexes", [])
         return doc
 
     def write_state(self, state: dict[str, Any]) -> None:
@@ -556,6 +568,38 @@ class Store:
             }
         )
         state["history"] = history[-100:]
+        # Durable, unbounded record of every live release.  A retry of the
+        # same version may rebuild the index (new created annotation -> new
+        # digest); keep each distinct index forever.
+        published_indexes = state.setdefault("publishedIndexes", [])
+        if not any(
+            isinstance(item, dict) and item.get("indexDigest") == index_digest
+            for item in published_indexes
+        ):
+            published_indexes.append(
+                {
+                    "tag": tag,
+                    "version": version,
+                    "indexDigest": index_digest,
+                    "indexSize": size,
+                    "publishedAt": state["current"]["publishedAt"],
+                }
+            )
+        # A version can be (re)published with a rebuilt index: remember all
+        # of them so every pull command that was ever shown stays valid.
+        releases_for_version = state.setdefault("publishedByVersion", {})
+        bucket = releases_for_version.setdefault(version, [])
+        if not any(
+            isinstance(item, dict) and item.get("indexDigest") == index_digest
+            for item in bucket
+        ):
+            bucket.append(
+                {
+                    "indexDigest": index_digest,
+                    "indexSize": size,
+                    "publishedAt": state["current"]["publishedAt"],
+                }
+            )
         try:
             self.write_state(state)
         except OSError as exc:
@@ -676,3 +720,240 @@ class Store:
         if not isinstance(document, dict):
             return None
         return document, index_digest
+
+    # -- read-only registry support ----------------------------------------
+    def _source_fingerprint(self) -> tuple[Any, ...] | None:
+        """Identity of the on-disk state/index pair for cache invalidation."""
+
+        stamps = []
+        for path in (self.state_path, self.root / "index.json"):
+            try:
+                info = path.stat()
+            except OSError:
+                return None
+            stamps.append((info.st_mtime_ns, info.st_size))
+        return stamps  # type: ignore[return-value]
+
+    def _published_index_digests(self, state: dict[str, Any]) -> list[str]:
+        """Every index digest that has ever gone live.
+
+        The durable ``publishedIndexes`` log is the primary source; the
+        tag descriptor in ``index.json`` is folded in as a defence in depth
+        (and to cover layouts created before the log existed).
+        """
+
+        digests: list[str] = []
+
+        def remember(digest: Any) -> None:
+            if (
+                isinstance(digest, str)
+                and parse_digest(digest) is not None
+                and digest not in digests
+            ):
+                digests.append(digest)
+
+        for item in state.get("publishedIndexes") or []:
+            if isinstance(item, dict):
+                remember(item.get("indexDigest"))
+        current = state.get("current")
+        if isinstance(current, dict):
+            remember(current.get("indexDigest"))
+        try:
+            index = self.read_index()
+        except StoreError:
+            index = {"manifests": []}
+        for descriptor in index.get("manifests") or []:
+            if isinstance(descriptor, dict):
+                remember(descriptor.get("digest"))
+        return digests
+
+    def _reachable_digests(self, index_digest: str) -> set[str]:
+        """All blobs reachable from a published top-level index."""
+
+        reachable: set[str] = {index_digest}
+        try:
+            top = load_json_bytes(blob_file(self.root, index_digest).read_bytes())
+        except (ValueError, OSError):
+            return reachable
+
+        def walk_index(document: Any) -> None:
+            if not isinstance(document, dict):
+                return
+            for descriptor in document.get("manifests") or []:
+                if not isinstance(descriptor, dict):
+                    continue
+                digest = descriptor.get("digest")
+                if parse_digest(digest) is None or digest in reachable:
+                    continue
+                reachable.add(digest)
+                media_type = descriptor.get("mediaType")
+                try:
+                    child = load_json_bytes(
+                        blob_file(self.root, digest).read_bytes()
+                    )
+                except (ValueError, OSError):
+                    continue
+                if media_type == INDEX_MEDIA_TYPE:
+                    walk_index(child)
+                elif isinstance(child, dict):
+                    config = child.get("config")
+                    if isinstance(config, dict):
+                        config_digest = config.get("digest")
+                        if parse_digest(config_digest) is not None:
+                            reachable.add(config_digest)
+                    for layer in child.get("layers") or []:
+                        if isinstance(layer, dict) and parse_digest(
+                            layer.get("digest")
+                        ) is not None:
+                            reachable.add(layer["digest"])
+
+        walk_index(top)
+        return reachable
+
+    def published_digests(self) -> set[str]:
+        """Digest allowlist for the read-only Registry API.
+
+        Only objects reachable from an index that has actually been published
+        are servable.  Blobs belonging exclusively to pending or failed
+        versions -- even though already ingested into the content store -- are
+        deliberately absent and therefore refused.
+        """
+
+        fingerprint = self._source_fingerprint()
+        with self._allowlist_lock:
+            cached = self._allowlist_cache
+            if cached is not None and cached[0] == fingerprint:
+                return set(cached[1])
+            allowlist: set[str] = set()
+            try:
+                state = self.read_state()
+            except StoreError:
+                state = _empty_state()
+            for index_digest in self._published_index_digests(state):
+                allowlist |= self._reachable_digests(index_digest)
+            self._allowlist_cache = (fingerprint, set(allowlist))
+            return set(allowlist)
+
+    def is_published_digest(self, digest: str) -> bool:
+        if parse_digest(digest) is None:
+            return False
+        return digest in self.published_digests()
+
+    def published_releases_by_version(self) -> dict[str, list[dict[str, Any]]]:
+        """Version -> every published index record (newest last)."""
+
+        try:
+            state = self.read_state()
+        except StoreError:
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        raw = state.get("publishedByVersion")
+        if isinstance(raw, dict):
+            for version, items in raw.items():
+                if not isinstance(version, str) or not isinstance(items, list):
+                    continue
+                records = [
+                    item
+                    for item in items
+                    if isinstance(item, dict)
+                    and parse_digest(item.get("indexDigest")) is not None
+                ]
+                if records:
+                    grouped[version] = records
+        # Backfill from the append-only log for older state files.
+        for item in state.get("publishedIndexes") or []:
+            if not isinstance(item, dict):
+                continue
+            version = item.get("version")
+            digest = item.get("indexDigest")
+            if not isinstance(version, str) or parse_digest(digest) is None:
+                continue
+            bucket = grouped.setdefault(version, [])
+            if not any(record.get("indexDigest") == digest for record in bucket):
+                bucket.append(
+                    {
+                        "indexDigest": digest,
+                        "indexSize": item.get("indexSize"),
+                        "publishedAt": item.get("publishedAt"),
+                    }
+                )
+        return grouped
+
+    def latest_published_index(self, version: str) -> dict[str, Any] | None:
+        records = self.published_releases_by_version().get(version)
+        if not records:
+            return None
+        return records[-1]
+
+    def backfill_published_indexes(self) -> None:
+        """Populate the durable release log from an older layout on startup."""
+
+        with self.lock():
+            state = self.read_state()
+            changed = False
+            log = state.setdefault("publishedIndexes", [])
+            known = {
+                item.get("indexDigest")
+                for item in log
+                if isinstance(item, dict)
+            }
+            current = state.get("current")
+            if isinstance(current, dict) and current.get("indexDigest") not in known:
+                log.append(
+                    {
+                        "tag": current.get("tag", self.cfg.tag),
+                        "version": current.get("version"),
+                        "indexDigest": current.get("indexDigest"),
+                        "indexSize": current.get("indexSize"),
+                        "publishedAt": current.get("publishedAt", utcnow()),
+                    }
+                )
+                changed = True
+            try:
+                index = self.read_index()
+            except StoreError:
+                index = {"manifests": []}
+            tags = self.tag_descriptors(index)
+            tag_descriptor = tags.get(self.cfg.tag)
+            if (
+                isinstance(tag_descriptor, dict)
+                and tag_descriptor.get("digest") not in known
+            ):
+                log.append(
+                    {
+                        "tag": self.cfg.tag,
+                        "version": (tag_descriptor.get("annotations") or {}).get(
+                            VERSION_ANNOTATION
+                        ),
+                        "indexDigest": tag_descriptor.get("digest"),
+                        "indexSize": tag_descriptor.get("size"),
+                        "publishedAt": utcnow(),
+                    }
+                )
+                changed = True
+            if changed:
+                self.write_state(state)
+
+    def infer_media_type(self, digest: str) -> str | None:
+        """Return the OCI media type of a stored JSON manifest/index blob."""
+
+        try:
+            path = blob_file(self.root, digest)
+        except ValueError:
+            return None
+        if not path.is_file() or path.stat().st_size > self.cfg.max_json_bytes:
+            return None
+        try:
+            document = load_json_bytes(path.read_bytes())
+        except (ValueError, OSError):
+            return None
+        if not isinstance(document, dict):
+            return None
+        media_type = document.get("mediaType")
+        if isinstance(media_type, str) and media_type:
+            return media_type
+        if isinstance(document.get("manifests"), list):
+            return INDEX_MEDIA_TYPE
+        if isinstance(document.get("layers"), list):
+            return MANIFEST_MEDIA_TYPE
+        return None

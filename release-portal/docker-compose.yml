@@ -1,7 +1,13 @@
 services:
   release-portal:
-    build: .
-    image: release-portal:local
+    # Pinned to one formal release: the tag is an exact version, never
+    # `latest`.  PORTAL_VERSION comes from the VERSION file via scripts/deploy.sh
+    # (override it explicitly only to test another immutable release).
+    image: release-portal:${PORTAL_VERSION:?set PORTAL_VERSION (see scripts/deploy.sh / VERSION)}
+    build:
+      context: .
+      args:
+        RELEASE_VERSION: ${PORTAL_VERSION}
     restart: unless-stopped
     ports:
       - "${PORTAL_PORT:-8080}:8080"
@@ -10,6 +16,12 @@ services:
       RELEASE_ARCHES: "${RELEASE_ARCHES:-amd64,arm64}"
       RELEASE_DATA_DIR: /data
       RELEASE_ARTIFACT_DIR: /artifacts
+      # Repository name used by the read-only Registry API and pull commands.
+      RELEASE_REGISTRY_REPO: "${RELEASE_REGISTRY_REPO:-app}"
+      # Preferred host shown in copy-paste pull commands (defaults to the
+      # request Host, which is correct for a local docker daemon).
+      RELEASE_REGISTRY_HOST: "${RELEASE_REGISTRY_HOST:-}"
+      RELEASE_VERSION: "${PORTAL_VERSION}"
       RELEASE_VERIFY_WORKERS: "4"
       RELEASE_RECONCILE_INTERVAL: "5"
     volumes:

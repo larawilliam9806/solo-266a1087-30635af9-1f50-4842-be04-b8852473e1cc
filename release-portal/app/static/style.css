@@ -124,4 +124,26 @@ tr.is-incomplete td { color: #3c4557; }
 
 details summary { cursor: pointer; color: var(--accent); font-size: 0.85rem; }
 
+.pull-box {
+  margin: 1rem 0;
+  padding: 0.9rem 1rem;
+  border: 1px solid #c9d6f7;
+  background: #f5f8ff;
+  border-radius: 8px;
+}
+.pull-box h3 { margin: 0 0 0.5rem; font-size: 0.98rem; }
+.pull-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin: 0.45rem 0; }
+.pull-cmd {
+  flex: 1 1 320px;
+  background: #101a33;
+  color: #e6ecfb;
+  padding: 0.55rem 0.7rem;
+  border-radius: 6px;
+  word-break: break-all;
+  white-space: normal;
+  user-select: all;
+}
+.copy-btn { padding: 0.35rem 0.8rem; font-size: 0.85rem; }
+.pull-time { color: var(--muted); font-size: 0.82rem; }
+
 .footer { text-align: center; color: var(--muted); font-size: 0.8rem; padding: 1rem 0 2rem; }
